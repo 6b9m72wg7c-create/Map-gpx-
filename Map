@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GPX 地圖路線檢視器 (GPX Viewer)</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang TC", "Microsoft JhengHei", sans-serif;
+      background: #f4f6f9;
+      color: #222;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+    header {
+      background: #1a2b4c;
+      color: #fff;
+      padding: 12px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.15);
+      z-index: 1000;
+    }
+    header h1 {
+      font-size: 1.1rem;
+      font-weight: 600;
+      letter-spacing: 0.5px;
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    input[type="file"] {
+      font-size: 0.9rem;
+      background: #fff;
+      color: #333;
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: none;
+      max-width: 240px;
+    }
+    #status {
+      font-size: 0.85rem;
+      color: #d0e2ff;
+    }
+    #map {
+      flex: 1;
+      width: 100%;
+      background: #e5e9f0;
+    }
+    #fallback {
+      display: none;
+      flex: 1;
+      width: 100%;
+      background: #fff;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>GPX 地圖路線檢視器 (GPX Viewer)</h1>
+    <div class="controls">
+      <input type="file" id="gpxFile" accept=".gpx,.xml" />
+      <span id="status">準備就緒，請選擇 GPX 檔案</span>
+    </div>
+  </header>
+
+  <div id="map"></div>
+  <canvas id="fallback"></canvas>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const statusEl = document.getElementById('status');
+    const fileInput = document.getElementById('gpxFile');
+    const mapDiv = document.getElementById('map');
+    const fallbackCanvas = document.getElementById('fallback');
+
+    let map = null;
+    let routeLayer = null;
+    let markers = [];
+
+    function initMap() {
+      if (typeof L !== 'undefined') {
+        map = L.map('map').setView([25.033, 121.5654], 12);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+          maxZoom: 19,
+          attribution: '&copy; OpenStreetMap'
+        }).addTo(map);
+        statusEl.textContent = '已就緒，請選擇 GPX 檔案';
+      } else {
+        mapDiv.style.display = 'none';
+        fallbackCanvas.style.display = 'block';
+        statusEl.textContent = '離線純路線模式（無法載入底圖）';
+      }
+    }
+
+    function drawFallback(points) {
+      const ctx = fallbackCanvas.getContext('2d');
+      const dpr = window.devicePixelRatio || 1;
+      const rect = fallbackCanvas.getBoundingClientRect();
+      fallbackCanvas.width = rect.width * dpr;
+      fallbackCanvas.height = rect.height * dpr;
+      ctx.scale(dpr, dpr);
+
+      ctx.clearRect(0, 0, rect.width, rect.height);
+      if (points.length === 0) return;
+
+      let minLat = Infinity, maxLat = -Infinity, minLon = Infinity, maxLon = -Infinity;
+      points.forEach(([lat, lon]) => {
+        if (lat < minLat) minLat = lat;
+        if (lat > maxLat) maxLat = lat;
+        if (lon < minLon) minLon = lon;
+        if (lon > maxLon) maxLon = lon;
+      });
+
+      const pad = 40;
+      const w = Math.max(rect.width - pad * 2, 10);
+      const h = Math.max(rect.height - pad * 2, 10);
+      const latSpan = Math.max(maxLat - minLat, 0.0001);
+      const lonSpan = Math.max(maxLon - minLon, 0.0001);
+      const scale = Math.min(w / lonSpan, h / latSpan);
+
+      const toX = lon => pad + (lon - minLon) * scale + (w - lonSpan * scale) / 2;
+      const toY = lat => pad + (maxLat - lat) * scale + (h - latSpan * scale) / 2;
+
+      ctx.beginPath();
+      ctx.strokeStyle = '#0066ff';
+      ctx.lineWidth = 3;
+      points.forEach(([lat, lon], i) => {
+        if (i === 0) ctx.moveTo(toX(lon), toY(lat));
+        else ctx.lineTo(toX(lon), toY(lat));
+      });
+      ctx.stroke();
+
+      // 起點 (綠)
+      const [sLat, sLon] = points[0];
+      ctx.fillStyle = '#16a34a';
+      ctx.beginPath(); ctx.arc(toX(sLon), toY(sLat), 6, 0, Math.PI * 2); ctx.fill();
+
+      // 終點 (紅)
+      const [eLat, eLon] = points[points.length - 1];
+      ctx.fillStyle = '#dc2626';
+      ctx.beginPath(); ctx.arc(toX(eLon), toY(eLat), 6, 0, Math.PI * 2); ctx.fill();
+    }
+
+    function parseGPX(xmlText) {
+      const parser = new DOMParser();
+      const xmlDoc = parser.parseFromString(xmlText, 'text/xml');
+      const trkpts = xmlDoc.getElementsByTagName('trkpt');
+      const rtepts = xmlDoc.getElementsByTagName('rtept');
+      const rawPoints = trkpts.length > 0 ? trkpts : rtepts;
+
+      const coords = [];
+      for (let i = 0; i < rawPoints.length; i++) {
+        const lat = parseFloat(rawPoints[i].getAttribute('lat'));
+        const lon = parseFloat(rawPoints[i].getAttribute('lon'));
+        if (!isNaN(lat) && !isNaN(lon)) {
+          coords.push([lat, lon]);
+        }
+      }
+      return coords;
+    }
+
+    fileInput.addEventListener('change', (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+
+      const reader = new FileReader();
+      reader.onload = (evt) => {
+        const points = parseGPX(evt.target.result);
+        if (points.length === 0) {
+          statusEl.textContent = '找不到有效的軌跡點，請確認檔案格式。';
+          return;
+        }
+
+        statusEl.textContent = `已載入 ${file.name}（共 ${points.length} 個座標點）`;
+
+        if (map) {
+          if (routeLayer) map.removeLayer(routeLayer);
+          markers.forEach(m => map.removeLayer(m));
+          markers = [];
+
+          routeLayer = L.polyline(points, { color: '#0066ff', weight: 4 }).addTo(map);
+          map.fitBounds(routeLayer.getBounds(), { padding: [30, 30] });
+
+          const startMarker = L.circleMarker(points[0], { radius: 7, color: '#fff', weight: 2, fillColor: '#16a34a', fillOpacity: 1 }).bindPopup('起點 (Start)').addTo(map);
+          const endMarker = L.circleMarker(points[points.length - 1], { radius: 7, color: '#fff', weight: 2, fillColor: '#dc2626', fillOpacity: 1 }).bindPopup('終點 (End)').addTo(map);
+          markers.push(startMarker, endMarker);
+        } else {
+          drawFallback(points);
+        }
+      };
+      reader.readAsText(file);
+    });
+
+    initMap();
+  </script>
+</body>
+</html>
